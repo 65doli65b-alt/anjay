@@ -1,0 +1,261 @@
+name: Build
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Doli
+        run: |
+          cat > ReloadMod.cpp <<'EOF_A'
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <fcntl.h>
+          #include <link.h>
+          #include <sys/syscall.h>
+          #include <sys/uio.h>
+          #include <unistd.h>
+
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <set>
+
+          #include <pl/Mod.hpp>
+          #include <pl/memory/Hook.hpp>
+
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AGReload", __VA_ARGS__)
+
+          // Baca memori dengan aman: alamat salah hanya menghasilkan false, bukan crash
+          static bool peek(uintptr_t src, void *dst, size_t n) {
+            src &= 0x00FFFFFFFFFFFFFFULL; // buang pointer tag Android
+            iovec local{dst, n};
+            iovec remote{reinterpret_cast<void *>(src), n};
+            return syscall(__NR_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) == static_cast<long>(n);
+          }
+
+          extern "C" void *ag_orig_exec;
+          void *ag_orig_exec = nullptr;
+
+          // true = command diblokir. ctx = CommandContext*, anggota pertamanya std::string command
+          extern "C" __attribute__((used)) bool ag_block(uintptr_t ctx) {
+            unsigned char s[24];
+            if (!peek(ctx, s, sizeof(s))) return false;
+            char cmd[64] = {};
+            size_t len;
+            if (s[0] & 1) {
+              uint64_t size, data;
+              std::memcpy(&size, s + 8, 8);
+              std::memcpy(&data, s + 16, 8);
+              len = size;
+              if (len == 0 || len > 100000 || !peek(data, cmd, len < 63 ? len : 63)) return false;
+            } else {
+              len = s[0] >> 1;
+              if (len == 0 || len > 22) return false;
+              std::memcpy(cmd, s + 1, len);
+            }
+            if (cmd[0] != '/' && !(cmd[0] >= 'a' && cmd[0] <= 'z')) return false;
+            const char *c = cmd[0] == '/' ? cmd + 1 : cmd;
+            const bool allowed = std::strncmp(c, "say @e", 6) == 0 && (c[6] == '\0' || c[6] == ' ' || c[6] == '[');
+            LOGI("command %s: %s", allowed ? "lolos" : "diblokir", cmd);
+            return !allowed;
+          }
+
+          // Trampolin: semua register argumen (termasuk x8) utuh saat diteruskan ke fungsi asli.
+          // Kalau diblokir, fungsi asli tidak dipanggil dan hasilnya 0.
+          extern "C" void ag_exec_hook();
+          asm(R"(
+            .text
+            .p2align 2
+            .global ag_exec_hook
+            .hidden ag_exec_hook
+          ag_exec_hook:
+            stp x29, x30, [sp, #-96]!
+            mov x29, sp
+            stp x0, x1, [sp, #16]
+            stp x2, x3, [sp, #32]
+            stp x4, x5, [sp, #48]
+            stp x6, x7, [sp, #64]
+            str x8, [sp, #80]
+            mov x0, x1
+            bl ag_block
+            tst w0, #0xff
+            b.ne 1f
+            ldp x0, x1, [sp, #16]
+            ldp x2, x3, [sp, #32]
+            ldp x4, x5, [sp, #48]
+            ldp x6, x7, [sp, #64]
+            ldr x8, [sp, #80]
+            ldp x29, x30, [sp], #96
+            adrp x16, ag_orig_exec
+            ldr x16, [x16, :lo12:ag_orig_exec]
+            br x16
+          1:
+            mov x0, #0
+            ldp x29, x30, [sp], #96
+            ret
+          )");
+
+          namespace {
+          constexpr uintptr_t kExec = 0xEBA413C;
+          const uint8_t sExec[16] = {0xfd, 0x7b, 0xbc, 0xa9, 0xfc, 0x5f, 0x01, 0xa9, 0xf6, 0x57, 0x02, 0xa9, 0xf4, 0x4f, 0x03, 0xa9};
+          uintptr_t g_base = 0;
+
+          bool endsWith(const char *s, size_t n, const char *x) {
+            const size_t m = std::strlen(x);
+            return n >= m && std::memcmp(s + n - m, x, m) == 0;
+          }
+          // Hanya doli of anpis yang boleh
+          const char *kAllowBp = "cdef4211-2d2f-4997-8d08-2a39528bf356";
+          const char *kAllowRp = "85488483-2f44-4db7-a33f-100ef4692d80";
+
+          // Cari manifest.json terdekat ke arah atas, lalu cocokkan UUID
+          bool allowedPack(const char *p, const char *marker, const char *id) {
+            const char *bp = std::strstr(p, marker);
+            if (!bp) return false;
+            const size_t stop = static_cast<size_t>(bp - p) + std::strlen(marker);
+            char path[1024];
+            size_t len = std::strlen(p);
+            if (len >= sizeof(path) - 16) return false;
+            std::memcpy(path, p, len + 1);
+            while (len > stop) {
+              while (len > stop && path[len - 1] != '/') --len;
+              if (len <= stop) break;
+              std::memcpy(path + len, "manifest.json", 14);
+              const int fd = static_cast<int>(syscall(__NR_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0));
+              if (fd >= 0) {
+                char b[8192];
+                size_t got = 0;
+                long r = 0;
+                while (got < sizeof(b) - 1 && (r = syscall(__NR_read, fd, b + got, sizeof(b) - 1 - got)) > 0) got += r;
+                syscall(__NR_close, fd);
+                b[got] = '\0';
+                return std::strstr(b, id) != nullptr;
+              }
+              --len;
+            }
+            return false;
+          }
+          bool redirectRp(const char *p) {
+            if (!std::strstr(p, "games/com.mojang/") || !std::strstr(p, "resource_packs/") || std::strstr(p, "premium_cache")) return false;
+            const size_t n = std::strlen(p);
+            if (endsWith(p, n, "manifest.json")) return false;
+            if (!(endsWith(p, n, ".json") || endsWith(p, n, ".png") || endsWith(p, n, ".tga") || endsWith(p, n, ".jpg") ||
+                  endsWith(p, n, ".ogg") || endsWith(p, n, ".fsb") || endsWith(p, n, ".wav") || endsWith(p, n, ".lang") ||
+                  endsWith(p, n, ".material"))) return false;
+            return !allowedPack(p, "resource_packs/", kAllowRp);
+          }
+          bool redirect(const char *p) {
+            if (!p) return false;
+            if (redirectRp(p)) return true;
+            const size_t n = std::strlen(p);
+            if (!std::strstr(p, "behavior_packs")) return false;
+            const bool code = endsWith(p, n, ".mcfunction") || (endsWith(p, n, ".js") && std::strstr(p, "/scripts/"));
+            return code && !allowedPack(p, "behavior_packs/", kAllowBp);
+          }
+
+          using O2 = int (*)(const char *, int, unsigned);
+          using O3 = int (*)(int, const char *, int, unsigned);
+          using F2 = FILE *(*)(const char *, const char *);
+          O2 o_open, o_open64, o_open2, o_open642;
+          O3 o_openat, o_openat64, o_openat2, o_openat642;
+          F2 o_fopen, o_fopen64;
+          const char *kNull = "/dev/null";
+          int fl(int f) { return O_RDONLY | (f & O_CLOEXEC); }
+
+          int h_open(const char *p, int f, unsigned m) { bool r = redirect(p); return o_open(r ? kNull : p, r ? fl(f) : f, m); }
+          int h_open64(const char *p, int f, unsigned m) { bool r = redirect(p); return o_open64(r ? kNull : p, r ? fl(f) : f, m); }
+          int h_open2(const char *p, int f, unsigned m) { bool r = redirect(p); return o_open2(r ? kNull : p, r ? fl(f) : f, m); }
+          int h_open642(const char *p, int f, unsigned m) { bool r = redirect(p); return o_open642(r ? kNull : p, r ? fl(f) : f, m); }
+          int h_openat(int d, const char *p, int f, unsigned m) { bool r = redirect(p); return o_openat(r ? AT_FDCWD : d, r ? kNull : p, r ? fl(f) : f, m); }
+          int h_openat64(int d, const char *p, int f, unsigned m) { bool r = redirect(p); return o_openat64(r ? AT_FDCWD : d, r ? kNull : p, r ? fl(f) : f, m); }
+          int h_openat2(int d, const char *p, int f, unsigned m) { bool r = redirect(p); return o_openat2(r ? AT_FDCWD : d, r ? kNull : p, r ? fl(f) : f, m); }
+          int h_openat642(int d, const char *p, int f, unsigned m) { bool r = redirect(p); return o_openat642(r ? AT_FDCWD : d, r ? kNull : p, r ? fl(f) : f, m); }
+          FILE *h_fopen(const char *p, const char *m) { bool r = m && m[0] == 'r' && redirect(p); return o_fopen(r ? kNull : p, m); }
+          FILE *h_fopen64(const char *p, const char *m) { bool r = m && m[0] == 'r' && redirect(p); return o_fopen64(r ? kNull : p, m); }
+
+          std::set<void *> done;
+          void hk(const char *name, void *detour, void *orig) {
+            void *a = dlsym(RTLD_DEFAULT, name);
+            if (!a || done.count(a)) return;
+            if (pl::memory::hook(a, detour, static_cast<void **>(orig)) == 0 && *static_cast<void **>(orig)) done.insert(a);
+          }
+          void installOpen() {
+            hk("open", (void *)h_open, &o_open);
+            hk("open64", (void *)h_open64, &o_open64);
+            hk("__open_2", (void *)h_open2, &o_open2);
+            hk("__open64_2", (void *)h_open642, &o_open642);
+            hk("openat", (void *)h_openat, &o_openat);
+            hk("openat64", (void *)h_openat64, &o_openat64);
+            hk("__openat_2", (void *)h_openat2, &o_openat2);
+            hk("__openat64_2", (void *)h_openat642, &o_openat642);
+            hk("fopen", (void *)h_fopen, &o_fopen);
+            hk("fopen64", (void *)h_fopen64, &o_fopen64);
+          }
+
+          int findBase(struct dl_phdr_info *i, size_t, void *d) {
+            if (i->dlpi_name && std::strstr(i->dlpi_name, "libminecraftpe.so")) {
+              *static_cast<uintptr_t *>(d) = i->dlpi_addr;
+              return 1;
+            }
+            return 0;
+          }
+
+          class Mod {
+          public:
+            bool load(pl::mod::ModContext &) {
+              installOpen(); // blokir script tidak tergantung versi game
+              dl_iterate_phdr(findBase, &g_base);
+              if (!g_base || std::memcmp(reinterpret_cast<void *>(g_base + kExec), sExec, 16) != 0) {
+                LOGI("versi game tak sepadan: command TIDAK diblokir");
+                return true;
+              }
+              const int r = pl::memory::hook(reinterpret_cast<void *>(g_base + kExec), reinterpret_cast<void *>(ag_exec_hook), &ag_orig_exec);
+              LOGI(r == 0 && ag_orig_exec ? "hook command dipasang" : "hook command GAGAL");
+              return true;
+            }
+            bool enable(pl::mod::ModContext &) { return true; }
+            bool disable(pl::mod::ModContext &) { return true; }
+            bool unload(pl::mod::ModContext &) { return true; }
+          };
+          Mod g_mod;
+          } // namespace
+
+          PL_REGISTER_MOD(Mod, g_mod)
+
+          EOF_A
+          cat > CMakeLists.txt <<'EOF_B'
+          cmake_minimum_required(VERSION 3.22)
+          project(ag_reload LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          include(FetchContent)
+          FetchContent_Declare(fmt GIT_REPOSITORY https://github.com/fmtlib/fmt.git GIT_TAG 11.2.0)
+          set(FMT_DOC OFF CACHE BOOL "" FORCE)
+          set(FMT_TEST OFF CACHE BOOL "" FORCE)
+          FetchContent_MakeAvailable(fmt)
+          add_library(ag_reload SHARED ReloadMod.cpp)
+          target_include_directories(ag_reload PRIVATE preloader-android/include)
+          target_compile_options(ag_reload PRIVATE -fvisibility=hidden)
+          find_library(LOG_LIB log)
+          target_link_libraries(ag_reload PRIVATE ${LOG_LIB} fmt::fmt)
+          target_link_options(ag_reload PRIVATE -Wl,--unresolved-symbols=ignore-all)
+
+          EOF_B
+          cat > manifest.json <<'EOF_C'
+          {"type":"preload-native","name":"Addon Guard Reload","author":"me","version":"1.7.0","entry":"libag_reload.so","minecraft_versions":[]}
+
+          EOF_C
+      - name: Build
+        run: |
+          git clone https://github.com/LiteLDev/preloader-android.git preloader-android
+          git -C preloader-android checkout cc08b40a31471d3e2dedb267f5f17b28da2b0604
+          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j2
+          mkdir -p pkg/ag_reload
+          cp build/libag_reload.so manifest.json pkg/ag_reload/
+          cd pkg && zip -r ../Addon_Guard_Reload.levipack ag_reload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Addon_Guard_Reload
+          path: Addon_Guard_Reload.levipack
